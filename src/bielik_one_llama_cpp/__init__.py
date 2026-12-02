@@ -1,3 +1,3 @@
-"""Bielik-One decision engine backed by llama.cpp."""
+"""Bielik-11B-v3.2-Instruct unified chat & typed decision engine backed by llama.cpp."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

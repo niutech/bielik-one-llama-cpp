@@ -4,14 +4,21 @@ import argparse
 import json
 import logging
 from pathlib import Path
+from typing import Any
 
 from .api import create_app
 from .backend import LlamaCppBackend
 from .calibration_fit import calibrate_model
-from .config import DEFAULT_PORT, EngineConfig
+from .config import (
+    DEFAULT_CONTEXT,
+    DEFAULT_DECISION_PREFIX,
+    DEFAULT_PORT,
+    DEFAULT_SERVED_MODEL_NAME,
+    EngineConfig,
+)
 from .decision import DecisionEngine
+from .llama_server_backend import LlamaServerBackend
 from .model_profiles import detect_model_profile, resolve_auto_calibration
-
 
 _LOG = logging.getLogger("bielik_one_llama_cpp")
 
@@ -19,9 +26,29 @@ _LOG = logging.getLogger("bielik_one_llama_cpp")
 def _add_runtime_arguments(
     parser: argparse.ArgumentParser,
     *,
-    default_n_ctx: int = 32768,
+    default_n_ctx: int | None = DEFAULT_CONTEXT,
     default_gpu_layers: int = -1,
 ) -> None:
+    parser.add_argument(
+        "--backend-url",
+        default=None,
+        help="URL of an external llama-server instance (e.g. http://127.0.0.1:8080)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["auto", "native", "legacy"],
+        default="auto",
+        help="decision protocol mode (default: auto; native for Bielik 3.2, legacy for v3.1)",
+    )
+    parser.add_argument(
+        "--decision-prefix",
+        choices=["empty-think", "plain"],
+        default=DEFAULT_DECISION_PREFIX,
+        help="native Bielik 3.2 assistant suffix before answer token (default: empty-think)",
+    )
+    parser.add_argument("--chat-format", default=None, help="optional llama-cpp-python chat_format override")
+    parser.add_argument("--workers", type=int, default=8, help="concurrent reads for llama-server (default: 8)")
+    parser.add_argument("--backend-timeout", type=float, default=180.0, help="HTTP timeout for llama-server (s)")
     parser.add_argument("--n-ctx", type=int, default=default_n_ctx)
     parser.add_argument("--n-gpu-layers", type=int, default=default_gpu_layers)
     parser.add_argument("--n-threads", type=int, default=None)
@@ -30,28 +57,70 @@ def _add_runtime_arguments(
     parser.add_argument("--verbose", action="store_true")
 
 
-def _make_backend(model_path: str, args, *, vocab_only: bool = False) -> LlamaCppBackend:
+def _make_backend(args: argparse.Namespace, *, vocab_only: bool = False) -> Any:
+    if not args.model and not args.backend_url:
+        raise SystemExit("Specify either a GGUF model path or --backend-url http://127.0.0.1:8080")
+    n_ctx = args.n_ctx if args.n_ctx is not None else (DEFAULT_CONTEXT if args.backend_url else 4096)
     config = EngineConfig(
-        model_path=model_path,
-        n_ctx=args.n_ctx,
+        model_path=args.model,
+        backend_url=args.backend_url,
+        n_ctx=n_ctx,
         n_gpu_layers=args.n_gpu_layers,
         n_threads=args.n_threads,
         n_batch=args.n_batch,
         n_ubatch=args.n_ubatch,
         vocab_only=vocab_only,
         verbose=args.verbose,
+        mode=args.mode,
+        decision_prefix=args.decision_prefix,
+        chat_format=args.chat_format,
+        served_model_name=getattr(args, "served_model_name", None),
+        backend_workers=args.workers,
+        backend_timeout=args.backend_timeout,
     )
+    if config.backend_url:
+        return LlamaServerBackend(config)
     return LlamaCppBackend(config)
 
 
+def _resolve_calibration(
+    args: argparse.Namespace,
+    *,
+    mode: str,
+) -> tuple[bool, str | None, str]:
+    if args.calibration == "none":
+        return False, None, "disabled by --no-calibration"
+    if args.calibration == "auto":
+        if args.model:
+            selection = resolve_auto_calibration(
+                args.model,
+                mode=mode,
+                decision_prefix=args.decision_prefix,
+            )
+            return selection.enabled, selection.path, selection.source
+        return False, None, "no local GGUF path for auto calibration; using raw probabilities"
+    calibration_path = args.calibration
+    if not Path(calibration_path).is_file():
+        raise SystemExit(f"Calibration file not found: {calibration_path}")
+    return True, calibration_path, "explicit calibration file"
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="bielik-one-llama-cpp", description="Bielik-One typed decision server using llama.cpp")
+    parser = argparse.ArgumentParser(
+        prog="bielik-one-llama-cpp",
+        description="Unified Bielik-11B-v3.2-Instruct chat & typed decision server using llama.cpp",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    serve = subparsers.add_parser("serve", help="load a GGUF model and start the HTTP API")
-    serve.add_argument("model", help="path to a merged Bielik-One GGUF")
+    serve = subparsers.add_parser("serve", help="start unified /v1/chat/completions + /v1/systemone HTTP API")
+    serve.add_argument("model", nargs="?", default=None, help="path to GGUF file (optional with --backend-url)")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=DEFAULT_PORT)
+    serve.add_argument(
+        "--served-model-name",
+        default=None,
+        help=f"public model name in /v1/models (default: {DEFAULT_SERVED_MODEL_NAME!r} or llama-server alias)",
+    )
     _add_runtime_arguments(serve)
     calibration = serve.add_mutually_exclusive_group()
     calibration.add_argument(
@@ -59,8 +128,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default="auto",
         metavar="PATH|auto",
         help=(
-            "calibration JSON; 'auto' (default) loads a model-specific sidecar, "
-            "or official 11B BF16 temperatures only when applicable"
+            "calibration JSON; 'auto' (default) loads <stem>.calibration.json or matching directory "
+            "calibration.json; native mode falls back to raw T=1 when absent"
         ),
     )
     calibration.add_argument(
@@ -71,15 +140,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="use raw probabilities even when a matching calibration file exists",
     )
 
-    check = subparsers.add_parser("check", help="verify native decision tokens in a GGUF model")
-    check.add_argument("model")
-    _add_runtime_arguments(check, default_n_ctx=4096, default_gpu_layers=0)
+    check = subparsers.add_parser("check", help="verify native Bielik 3.2 answer tokens or legacy decision tokens")
+    check.add_argument("model", nargs="?", default=None, help="path to GGUF file (optional with --backend-url)")
+    _add_runtime_arguments(check, default_n_ctx=None, default_gpu_layers=0)
 
     calibrate = subparsers.add_parser(
         "calibrate",
         help="fit model-specific temperatures on a labelled JSONL validation set",
     )
-    calibrate.add_argument("model", help="path to the GGUF that will be calibrated")
+    calibrate.add_argument("model", nargs="?", default=None, help="path to GGUF file (optional with --backend-url)")
     calibrate.add_argument("--dataset", required=True, help="labelled validation data in JSONL format")
     calibrate.add_argument(
         "--output",
@@ -102,68 +171,72 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
     if args.command == "serve":
-        backend = _make_backend(args.model, args)
-        if args.calibration == "none":
-            use_calibration, calibration_path = False, None
-            calibration_source = "disabled by --no-calibration"
-        elif args.calibration == "auto":
-            selection = resolve_auto_calibration(args.model)
-            use_calibration, calibration_path = selection.enabled, selection.path
-            calibration_source = selection.source
-        else:
-            calibration_path = args.calibration
-            if not Path(calibration_path).is_file():
-                raise SystemExit(f"Calibration file not found: {calibration_path}")
-            use_calibration, calibration_source = True, "explicit calibration file"
-
-        _LOG.info("Model profile: %s", detect_model_profile(args.model).as_dict())
-        _LOG.info("Calibration: %s", calibration_source)
-        engine = DecisionEngine(
-            backend,
-            calibration=use_calibration,
-            calibration_path=calibration_path,
-        )
+        backend = _make_backend(args)
         try:
-            import uvicorn
-        except ImportError as exc:  # pragma: no cover - exercised on runtime host
-            raise SystemExit("Install project dependencies first: pip install -e .") from exc
-        app = create_app(engine, model_id=Path(args.model).name)
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+            use_calibration, calibration_path, calibration_source = _resolve_calibration(
+                args, mode=backend.mode
+            )
+            if args.model:
+                _LOG.info("Model profile: %s", detect_model_profile(args.model).as_dict())
+            _LOG.info("Backend: %s (mode=%s)", backend.engine_name, backend.mode)
+            _LOG.info("Calibration: %s", calibration_source)
+
+            served_name = (
+                args.served_model_name
+                or getattr(backend, "model_alias", None)
+                or (DEFAULT_SERVED_MODEL_NAME if backend.mode == "native" else Path(args.model).name)
+            )
+            engine = DecisionEngine(
+                backend,
+                calibration=use_calibration,
+                calibration_path=calibration_path,
+                model_id=served_name,
+            )
+            try:
+                import uvicorn
+            except ImportError as exc:  # pragma: no cover - exercised on runtime host
+                raise SystemExit("Install project dependencies first: pip install -e .") from exc
+            app = create_app(engine, model_id=served_name, backend=backend)
+            uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        finally:
+            close_fn = getattr(backend, "close", None)
+            if callable(close_fn):
+                close_fn()
         return
 
     if args.command == "check":
-        backend = _make_backend(args.model, args, vocab_only=True)
-        print(json.dumps({
-            "status": "ok",
-            "model_profile": detect_model_profile(args.model).as_dict(),
-            "decision_tokens": len(backend.decision_token_ids),
-            "decision_vocabulary_validated": True,
-            "token_ids_consecutive": list(backend.decision_token_ids) == list(range(
-                backend.decision_token_ids[0],
-                backend.decision_token_ids[0] + len(backend.decision_token_ids),
-            )),
-            "legacy_11b_token_id_range_matches": backend.decision_token_id_range_matches_hf,
-            "hf_token_id_range_matches": backend.decision_token_id_range_matches_hf,
-            "first_token_id": backend.decision_token_ids[0],
-            "last_token_id": backend.decision_token_ids[-1],
-        }, indent=2))
+        backend = _make_backend(args, vocab_only=True)
+        try:
+            report = backend.check_capabilities()
+            if args.model:
+                report["model_profile"] = detect_model_profile(args.model).as_dict()
+            print(json.dumps(report, indent=2))
+        finally:
+            close_fn = getattr(backend, "close", None)
+            if callable(close_fn):
+                close_fn()
         return
 
     if args.command == "calibrate":
         if args.min_samples_per_type < 2:
             raise SystemExit("--min-samples-per-type must be at least 2")
-        backend = _make_backend(args.model, args)
-        # A calibration run must start from temperature=1.0 so its predictions
-        # represent the uncalibrated GGUF, not the shipped 11B BF16 profile.
-        engine = DecisionEngine(backend, calibration=False)
-        result = calibrate_model(
-            engine,
-            model_path=args.model,
-            dataset_path=args.dataset,
-            output_path=args.output,
-            min_samples_per_type=args.min_samples_per_type,
-        )
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if not args.model and not args.output:
+            raise SystemExit("--output is required when calibrating via --backend-url without a GGUF path")
+        backend = _make_backend(args)
+        try:
+            engine = DecisionEngine(backend, calibration=False)
+            result = calibrate_model(
+                engine,
+                model_path=args.model,
+                dataset_path=args.dataset,
+                output_path=args.output,
+                min_samples_per_type=args.min_samples_per_type,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        finally:
+            close_fn = getattr(backend, "close", None)
+            if callable(close_fn):
+                close_fn()
         return
 
     raise SystemExit(2)

@@ -7,7 +7,10 @@ from typing import Any, Iterable
 
 import numpy as np
 
+from .config import DEFAULT_READ_TWICE_MAX_INPUT_TOKENS
 from .model_profiles import detect_model_profile
+
+_PROB_CLIP = 1e-12
 
 
 class CalibrationDatasetError(ValueError):
@@ -15,7 +18,7 @@ class CalibrationDatasetError(ValueError):
 
 
 def _clip_probability(value: float) -> float:
-    return float(np.clip(value, 1e-7, 1.0 - 1e-7))
+    return float(np.clip(value, _PROB_CLIP, 1.0 - _PROB_CLIP))
 
 
 def _binary_logit(probability: float) -> float:
@@ -34,7 +37,7 @@ def _temperature_loss(log_temperature: float, samples: list[tuple[np.ndarray, in
     temperature = math.exp(log_temperature)
     losses: list[float] = []
     for probabilities, target in samples:
-        logits = np.log(np.clip(probabilities, 1e-7, 1.0))
+        logits = np.log(np.clip(probabilities, _PROB_CLIP, 1.0))
         calibrated = _softmax(logits / temperature)
         losses.append(-math.log(max(float(calibrated[target]), 1e-15)))
     return float(np.mean(losses))
@@ -95,7 +98,7 @@ def fit_temperature(
             raise CalibrationDatasetError("multiclass calibration expects finite probability vectors")
         if target < 0 or target >= p.size:
             raise CalibrationDatasetError("gold class index is outside the option range")
-        p = np.clip(p, 1e-7, 1.0)
+        p = np.clip(p, _PROB_CLIP, 1.0)
         p = p / p.sum()
         normalized.append((p, int(target)))
 
@@ -194,7 +197,7 @@ def _read_jsonl(path: str | Path) -> Iterable[tuple[int, dict[str, Any]]]:
 def calibrate_model(
     engine,
     *,
-    model_path: str | Path,
+    model_path: str | Path | None,
     dataset_path: str | Path,
     output_path: str | Path | None = None,
     min_samples_per_type: int = 20,
@@ -211,6 +214,8 @@ def calibrate_model(
         "choice": [], "binary": [], "score": []
     }
     labels_samples: list[tuple[float, bool]] = []
+    is_native_engine = bool(getattr(engine, "is_native", False))
+    default_read_twice = is_native_engine
     profile_signature: tuple[Any, ...] | None = None
     rows = 0
 
@@ -224,10 +229,14 @@ def calibrate_model(
         expected_by_name = sample.get("expected")
         if not isinstance(expected_by_name, dict):
             raise CalibrationDatasetError(f"line {line_number}: 'expected' must be an object")
+        row_read_twice = sample.get("read_twice", default_read_twice)
+        row_rt_max = sample.get("read_twice_max_input_tokens", DEFAULT_READ_TWICE_MAX_INPUT_TOKENS if is_native_engine else None)
         signature = (
             sample.get("permutations", 1),
-            sample.get("read_twice", False),
+            row_read_twice,
             sample.get("questions_before_state", False),
+            row_rt_max,
+            sample.get("seed", 0),
         )
         if profile_signature is None:
             profile_signature = signature
@@ -244,9 +253,18 @@ def calibrate_model(
 
         request = {
             key: sample[key]
-            for key in ("state", "questions", "permutations", "read_twice", "questions_before_state")
+            for key in (
+                "state",
+                "questions",
+                "permutations",
+                "read_twice",
+                "questions_before_state",
+                "read_twice_max_input_tokens",
+                "seed",
+            )
             if key in sample
         }
+        request["read_twice"] = row_read_twice
         request["temperature"] = 1.0  # collect raw softmax/sigmoid probabilities
         answers = engine.decide(request)["answers"]
 
@@ -287,9 +305,10 @@ def calibrate_model(
                             f"line {line_number}: labels expected value is missing key {key!r}"
                         )
                     probability = float(probability_map[key])
-                    if question.get("mode", "head") == "per_option":
-                        # per_option uses the binary true/false softmax and the
-                        # binary temperature, not the labels-head sigmoid T.
+                    is_native = bool(getattr(engine, "is_native", False))
+                    if not is_native and question.get("mode", "head") == "per_option":
+                        # Legacy per_option uses the binary true/false softmax and the
+                        # binary temperature, not the labels temperature.
                         multiclass["binary"].append((
                             np.asarray([probability, 1.0 - probability], dtype=np.float64),
                             0 if label_targets[key] else 1,
@@ -336,22 +355,38 @@ def calibrate_model(
     temperatures["labels"] = temperature
     diagnostics["labels"] = details
 
-    model = Path(model_path)
-    output = Path(output_path) if output_path is not None else model.with_suffix(".calibration.json")
+    if model_path is not None:
+        model = Path(model_path)
+        output = Path(output_path) if output_path is not None else model.with_suffix(".calibration.json")
+        model_name = model.name
+        profile = detect_model_profile(model)
+    else:
+        if output_path is None:
+            raise ValueError("output_path is required when calibrating without a local model_path")
+        output = Path(output_path)
+        model_name = getattr(engine, "model_id", "unknown")
+        profile = detect_model_profile(model_name)
     output.parent.mkdir(parents=True, exist_ok=True)
-    profile = detect_model_profile(model)
     document: dict[str, Any] = {
         "schema_version": 2,
         "method": "temperature_scaling",
-        "model_file": model.name,
+        "complete_validation_collection": all(bool(d.get("fitted")) for d in diagnostics.values()),
+        "model_file": model_name,
         "model_profile": profile.as_dict(),
         "temperatures": temperatures,
         "samples": {key: int(value.get("samples", 0)) for key, value in diagnostics.items()},
         "fit": diagnostics,
+        "configuration": {
+            "precision": profile.quantization.lower() if profile.quantization != "unknown" else "unknown",
+            "decision_prefix": getattr(getattr(engine, "backend", None), "decision_prefix", "empty-think"),
+            "permutations": profile_signature[0] if profile_signature else 1,
+            "read_twice": profile_signature[1] if profile_signature else default_read_twice,
+            "questions_before_state": profile_signature[2] if profile_signature else False,
+        },
         "valid_for": {
             "prompt_profile": {
                 "permutations": profile_signature[0] if profile_signature else 1,
-                "read_twice": profile_signature[1] if profile_signature else False,
+                "read_twice": profile_signature[1] if profile_signature else default_read_twice,
                 "questions_before_state": profile_signature[2] if profile_signature else False,
             },
             "dataset_rows": rows,

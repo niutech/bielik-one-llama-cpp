@@ -1,90 +1,104 @@
 # Bielik-One-llama-cpp
 
-Silnik decyzji dla **`speakleash/Bielik-One-11B-v3.1-r1`** z backendem **`llama-cpp-python`** zamiast vLLM. Projekt udostępnia zgodny kształt żądania `POST /v1/systemone` i cztery typy odpowiedzi: `choice`, `noul`, `score`, `labels`.
+Zunifikowany serwer czatu (`/v1/chat/completions`, `/v1/completions`) oraz silnika decyzji (`/v1/systemone`) dla **`speakleash/Bielik-11B-v3.2-Instruct`** z backendem **`llama.cpp`** (zewnętrzny `llama-server` **lub** wbudowany `llama-cpp-python`), działający na **jednym załadowanym modelu** bez narzutu pamięci.
 
-**Status implementacji:** repozytorium zawiera kompletną warstwę serwera, walidację, readout logitów, obliczanie rozkładów, temperatury kalibracyjne, CLI i testy jednostkowe bez GPU.
+Obsługuje GGUF w **`BF16`** oraz **`Q8_0`** (a także starsze modele `Bielik-One-11B-v3.1-r1` / `4B` w trybie `legacy`).
 
-Obsługa modeli 4B/11B i profili kwantyzacji GGUF oraz automatyczny dobór kalibracji: zobacz [KWANTYZACJA](KWANTYZACJA.md).
+Szczegóły konwersji BF16/Q8_0 oraz kalibracji: zobacz [KWANTYZACJA.md](KWANTYZACJA.md).
 
-## Co robi silnik
+## Jak działa silnik w Bieliku 11B v3.2
 
-- Wczytuje **scalony model Bielik-One** z pliku GGUF przez `llama-cpp-python`.
-- Odczytuje logity tokenów `<|systemone_decision_XXXX|>` bez generowania tekstu. Używa niskopoziomowego `llama_get_logits_ith(ctx, -1)`, więc nie alokuje pełnej macierzy `n_ctx × vocab` w `Llama.scores`.
-- Implementuje `choice` (softmax po opcjach), `noul` (prawdopodobieństwo `true`), `score` (rozkład na uporządkowanej skali i wartość oczekiwaną) i `labels` (niezależny sigmoid dla każdej etykiety).
-- `labels.mode="head"` ocenia etykiety jednym przebiegiem. `labels.mode="per_option"` wykonuje osobny odczyt binarny dla każdej etykiety.
-- Obsługuje opcje żądania `permutations` (1–16), `read_twice` oraz `questions_before_state`.
-- Współdzieli rzeczywisty prefiks KV cache llama.cpp pomiędzy pytaniami o ten sam stan. Dla domyślnego układu stan jest przetwarzany raz, a kolejne pytania dokładają tylko swój sufiks.
-- Zwraca `probabilities`, `selected` (wybrany klucz) i `confidence` zgodnie z formułami opisanymi w README oryginalnego projektu.
-- Domyślnie wystawia API na `127.0.0.1:8026`, z `/health`, `/v1/models` i dokumentacją OpenAPI pod `/docs`.
+Zgodnie z dokumentacją [Typed decisions](https://huggingface.co/speakleash/Bielik-11B-v3.2-Instruct#typed-decisions) i [Native Bielik 3.2](https://github.com/speakleash/bielik-one/blob/main/docs/native.md):
+
+- **Jeden model, zero narzutu pamięci:** ten sam załadowany model GGUF (`BF16` lub `Q8_0`) obsługuje jednocześnie autoregresyjne generowanie tekstu (`/v1/chat/completions`, `/v1/completions`) oraz deterministyczne decyzje (`/v1/systemone`). Nie wymaga LoRA, dodatkowych głowic ani drugiego procesu z wagami.
+- **Natywne tokeny odpowiedzi:** zamiast `<|systemone_decision_XXXX|>` silnik formatuje stan i kryteria w ChatML z sufiksem `<|im_start|>assistant\n<think></think>` (lub bez niego przy `--decision-prefix plain`) i odczytuje logity istniejących tokenów odpowiedzi:
+  - `choice`: `A..Z`, `a..z`, `AA..ZZ` (do 255 opcji),
+  - `noul`: `no` i `yes`,
+  - `score`: cyfry `0..9` (2–10 poziomów),
+  - `labels`: automatycznie rozwijane do niezależnych binarnych odczytów `noul` z temperaturą `labels` i progiem `0.5` (bez limitu puli etykiet `choice`).
+- **Dwa tryby backendu:**
+  1. **Wbudowany `llama-cpp-python`:** ładuje plik `.gguf` raz w procesie. `/v1/systemone` odczytuje surowe logity bezpośrednio przez `llama_get_logits_ith(ctx, -1)` z ponownym użyciem prefiksu KV cache (`kv_cache_seq_rm`), a `/v1/chat/completions` korzysta z tej samej instancji `Llama` (w tym streaming SSE).
+  2. **Zewnętrzny `llama-server` (`--backend-url`):** łączy się z uruchomionym procesem `llama-server` (`llama.cpp`), który ładuje GGUF tylko raz. `/v1/chat/completions` i `/v1/completions` są przekazywane bezpośrednio (ze streamingiem SSE, szablonem Jinja, tool-callingiem i ciągłym batchingiem `llama.cpp`), a `/v1/systemone` tokenizuje przez `POST /tokenize` i odczytuje względne logity tokenów odpowiedzi przez `POST /completion` (`logit_bias` + `post_sampling_probs` + `samplers: ["temperature"]` + `cache_prompt: true`).
 
 ## Instalacja
 
-### 1. Zainstaluj llama-cpp-python
-
-Projekt wymaga `llama-cpp-python>=0.3.16`, ponieważ backend pobiera logity ostatniego tokenu przez `llama_get_logits_ith`. Starsze wersje nie są obsługiwane.
-
-Wariant CPU:
+### Wariant lekki (zewnętrzny `llama-server`, bez kompilacji C++/CUDA)
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-pip install -e '.[test]'
+pip install -e .
 ```
 
-Dla NVIDIA CUDA zbuduj `llama-cpp-python` z obsługą CUDA (wersję i flagi dobierz do lokalnego toolkitu CUDA):
+### Wariant lokalny (wbudowany `llama-cpp-python`)
+
+CPU / domyślny build:
+
+```bash
+pip install -e '.[local]'
+```
+
+Dla NVIDIA CUDA (`llama-cpp-python`):
 
 ```bash
 CMAKE_ARGS='-DGGML_CUDA=on' FORCE_CMAKE=1 \
   pip install --upgrade --force-reinstall --no-cache-dir llama-cpp-python
-pip install -e '.[test]'
+pip install -e '.[local,test]'
 ```
 
-Dla macOS/Metal:
+Do uruchamiania testów użyj `pip install -e '.[test]'` (lub `'.[local,test]'`).
+
+## Uruchomienie
+
+### Wariant 1: Wbudowany `llama-cpp-python` (jeden proces)
 
 ```bash
-CMAKE_ARGS='-DGGML_METAL=on' FORCE_CMAKE=1 \
-  pip install --upgrade --force-reinstall --no-cache-dir llama-cpp-python
-pip install -e '.[test]'
-```
+bielik-one-llama-cpp check ./Bielik-11B-v3.2-Instruct-Q8_0.gguf
 
-### 2. Pobierz wybrany plik GGUF
-
-Wybierz kwantyzację (`BF16`, `Q8_0` albo `Q4_K_M`) pliku GGUF do pobrania z [Hugging Face](https://huggingface.co/jglowa/Bielik-One-11B-v3.1-r1-GGUF).
-
-```bash
-pip install -U huggingface_hub
-hf download jglowa/Bielik-One-11B-v3.1-r1-GGUF Bielik-One-11B-v3.1-r1-BF16.gguf --local-dir .
-```
-
-### 4. Sprawdź tokeny decyzyjne i uruchom API
-
-```bash
-bielik-one-llama-cpp check ./Bielik-One-11B-v3.1-r1-BF16.gguf
-
-bielik-one-llama-cpp serve ./Bielik-One-11B-v3.1-r1-BF16.gguf \
+bielik-one-llama-cpp serve ./Bielik-11B-v3.2-Instruct-Q8_0.gguf \
   --host 127.0.0.1 --port 8026 --n-ctx 32768 --n-gpu-layers -1
 ```
 
-`--n-gpu-layers -1` próbuje umieścić wszystkie warstwy na GPU. Dla CPU ustaw `--n-gpu-layers 0`; dla częściowego offloadu podaj odpowiednią liczbę. Można też ograniczyć `--n-ctx`, `--n-batch` i `--n-ubatch`, aby dopasować pamięć do sprzętu.
+Dla wariantu `BF16` podaj `./Bielik-11B-v3.2-Instruct-BF16.gguf` (jeśli obok pliku znajduje się oficjalny `calibration.json` dla BF16, zostanie wczytany automatycznie).
 
-Pole `hf_token_id_range_matches` w wyniku `check` porównuje słownik z układem modelu 11B (651 tokenów od ID 32000). Wartość `false` jest oczekiwana dla modelu 4B i nie oznacza błędu; wynik `status: "ok"` potwierdza poprawność tokenizacji markerów. Sam test słownika nie potwierdza zgodności promptu ani jakości decyzji.
+### Wariant 2: Zewnętrzny `llama-server` (zero narzutu pamięci, natywny parser czatu/narzędzi C++)
 
-Następnie sprawdź:
+Uruchom `llama-server` (z `llama.cpp`) na porcie np. `8080`:
 
 ```bash
-curl http://127.0.0.1:8026/health
+llama-server -m ./Bielik-11B-v3.2-Instruct-Q8_0.gguf \
+  --alias bielik-base --host 127.0.0.1 --port 8080 \
+  --ctx-size 32768 --parallel 4 --jinja -ngl 99
 ```
+
+Następnie uruchom frontend/silnik decyzji wskazując `--backend-url`:
+
+```bash
+bielik-one-llama-cpp check --backend-url http://127.0.0.1:8080
+
+bielik-one-llama-cpp serve --backend-url http://127.0.0.1:8080 \
+  --host 127.0.0.1 --port 8026 --workers 4 \
+  --calibration ./Bielik-11B-v3.2-Instruct-Q8_0.calibration.json
+```
+
+Oba endpointy (`/v1/chat/completions` i `/v1/systemone`) są dostępne pod `http://127.0.0.1:8026` pod wspólną nazwą modelu (`bielik-base`).
 
 ## API
 
-### Przykładowe żądanie
+- `GET /health`, `GET /v1/systemone/health` — status gotowości serwera i kalibracji
+- `GET /v1/models` — lista modeli OpenAI (`bielik-base`)
+- `POST /v1/systemone` — decyzje typowane (`choice`, `noul`, `score`, `labels`)
+- `POST /v1/chat/completions` — standardowy czat OpenAI-compatible (w tym `stream: true`)
+- `POST /v1/completions` — standardowe uzupełnianie tekstu OpenAI-compatible
+
+### Przykład żądania `/v1/systemone`
 
 ```bash
 curl -s http://127.0.0.1:8026/v1/systemone \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "decision",
+    "model": "bielik-base",
     "state": "Faktura 12/2026 na 4300 EUR nie została opłacona. Termin minął wczoraj.",
     "questions": {
       "status": {
@@ -119,96 +133,30 @@ curl -s http://127.0.0.1:8026/v1/systemone \
   }'
 ```
 
-### Kształt odpowiedzi
-
-Odpowiedź zawiera mapę `answers`, indeksowaną nazwą pytania. Pola wynikowe:
-
-- `choice`: wybrany klucz `choice`, rozkład `probabilities`, `confidence`.
-- `noul`: prawdopodobieństwo prawdy w polu `noul`; `probabilities` zawiera `false` i `true`. Logity mają kanoniczną kolejność `true`, `false`, niezależnie od kolejności kluczy w JSON; bez `criteria` silnik używa opisów `Yes` i `No`.
-- `score`: wartość oczekiwana poziomu (indeksy od 0), rozkład `probabilities`, mapa `legend`, `confidence`.
-- `labels`: niezależne prawdopodobieństwa, lista `selected` (domyślny próg 0.5), `confidence` jako prawdopodobieństwo poprawności całego zestawu, `mode`.
-
-`confidence` opisuje koncentrację rozkładu, a nie jest niezależną gwarancją prawdopodobieństwa poprawności. Dla decyzji wpływających na ludzi lub finanse stosuj walidację domenową i zatwierdzenie przez człowieka.
-
-### Opcje sposobu odczytu (zgodność z upstream)
-
-Opcje są ustawiane na poziomie całego żądania `POST /v1/systemone`:
-
-```json
-{
-  "state": "Treść wspólnego stanu...",
-  "permutations": 4,
-  "read_twice": true,
-  "questions_before_state": false,
-  "questions": {
-    "decision": {
-      "type": "choice",
-      "instructions": "Która kategoria pasuje?",
-      "criteria": {"a": "A", "b": "B", "c": "C"}
-    }
-  }
-}
-```
-
-- `permutations` (domyślnie `1`, zakres `1..16`) wykonuje odczyty z różnym ułożeniem opcji. Wyniki każdego odczytu są mapowane do pierwotnych kluczy, kalibrowane i uśredniane jako prawdopodobieństwa. Pierwszy przebieg zachowuje kolejność wejściową; pozostałe kolejności są deterministyczne dla nazwy pytania, typu i kluczy opcji, aby powtarzane żądania dawały powtarzalny układ.
-- Dla opcji binarnych istnieją tylko dwa różne porządki. `labels.mode="per_option"` używa najwyżej tych dwóch porządków na kandydata, nawet gdy `permutations` ma większą wartość.
-- `read_twice: true` umieszcza stan w promptcie dwukrotnie przed częścią decyzyjną (albo — przy `questions_before_state: true` — po niej). To jeden forward z dłuższym promptem, a nie dwa niezależne odczyty.
-- `questions_before_state: true` przenosi całe pytanie wraz z opcjami przed stan. W tym układzie nie można współdzielić prefiksu zawierającego stan, ponieważ stan występuje po zmiennej treści pytania; cache nadal może zachować wspólny nagłówek.
-- Przy domyślnym `questions_before_state: false` wspólny prefiks kończy się po bloku stanu (także po jego powtórzeniu, jeżeli `read_twice` jest aktywne). Backend utrzymuje KV cache llama.cpp, usuwa poprzedni sufiks na granicy prefiksu i dekoduje tylko nowy sufiks pytania. Jeżeli dany build llama.cpp nie pozwala na częściowe usunięcie KV, backend bezpiecznie przelicza prompt od początku.
-
-Ograniczenia zgodne z upstream: maksymalnie 64 pytania, 16 permutacji, 1024 odczyty na żądanie oraz 2 000 000 znaków treści powtarzanej przez `labels.mode="per_option"`. Budżet odczytów uwzględnia wszystkie pytania, permutacje i odczyty per-opcja. Powtórzenie stanu nie zwiększa liczby odczytów, ale zwiększa długość promptu i zużycie kontekstu.
-
-Uwaga: zgodność semantyki opcji nie oznacza identycznego promptu ani identycznych wyników liczbowych. Implementacja permutacji jest deterministyczna, ale nie potwierdziłem tożsamości kolejności pseudolosowej z wewnętrznym algorytmem upstream. Ponadto prompt zadaniowy nadal wymaga porównania na rzeczywistym GGUF z upstreamowym silnikiem.
-
-### Kalibracja
-
-W katalogu znajduje się `calibration.json` z temperaturami z oficjalnego pliku modelu: `choice=2.1067`, `binary=1.8987`, `score=2.7321`, `labels=1.0`. Są one dopasowane do referencyjnego serwowania BF16 i oryginalnego promptu `bielik-one`. Nie są gwarantowane dla Q4/Q8 ani dla promptu z tej implementacji. Dla kwantyzowanego GGUF zacznij od surowych wyników:
+### Przykład żądania `/v1/chat/completions`
 
 ```bash
-bielik-one-llama-cpp serve Bielik-One-11B-v3.1-r1-Q4_K_M.gguf --no-calibration
+curl -s http://127.0.0.1:8026/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "bielik-base",
+    "messages": [{"role": "user", "content": "Streść status faktury w jednym zdaniu."}],
+    "temperature": 0.2
+  }'
 ```
 
-Po zebraniu lokalnego zbioru walidacyjnego dopasuj osobne temperatury dla `choice`, `binary`, `score` i `labels`, a następnie podaj plik przez `--calibration calibration-local.json`. Nie należy traktować samych temperatur BF16 jako kalibracji dla kwantyzacji.
+### Opcje żądania `/v1/systemone`
 
-## Parametry
-
-```text
-bielik-one-llama-cpp serve Bielik-One-11B-v3.1-r1-BF16.gguf
-  --host 127.0.0.1
-  --port 8026
-  --n-ctx 32768
-  --n-gpu-layers -1
-  --n-threads N
-  --n-batch 2048
-  --n-ubatch 512
-  --calibration PATH
-  --no-calibration
-```
-
-Ograniczenia wejścia: maks. 64 pytania, 651 opcji na typ, 400 000 znaków stanu, 400 000 znaków pytań oraz 1024 odczyty decyzyjne na żądanie. Treści użytkownika są traktowane jako dane i neutralizowane z markerów ChatML przed umieszczeniem w promptcie.
+- `read_twice` (domyślnie `true` w trybie natywnym Bielik 3.2): powtarza wejście przed decyzją, jeśli standardowy prompt mieści się w `read_twice_max_input_tokens`.
+- `read_twice_max_input_tokens` (domyślnie `4096`, lub `null` bez progu): próg długości standardowego promptu (w tokenach) dla `read_twice`. Przekroczenie limitu kontekstu (`n_ctx`) zwraca `422` bez ucinania.
+- `permutations` (`1..16`, domyślnie `1`) i `seed` (domyślnie `0`): uśrednianie permutacji kolejności opcji.
+- `questions_before_state` (domyślnie `false`): umieszcza zapowiedź pytań przed stanem.
+- `prompt_details` (domyślnie `false`): dołącza szczegółowe długości promptów w polu `prompt.reads`.
+- `temperature`: opcjonalne nadpisanie kalibracji (liczba lub mapa po typach pytań).
 
 ## Testy
-
-Testy jednostkowe nie wymagają modelu ani GPU:
 
 ```bash
 pip install -e '.[test]'
 pytest -q
 ```
-
-Testy porównawcze jakości wymagają wczytanego GGUF i oznaczonego zbioru walidacyjnego. Rekomendowane porównanie: dokładność decyzji, NLL/Brier/ECE, zgodność z upstream `bielik-one` oraz odsetek decyzji przy progach operacyjnych.
-
-## Różnice względem `bielik-one`
-
-- Backend vLLM i plugin vLLM zastąpiono bezpośrednim odczytem logitów z `llama-cpp-python`.
-- Obsługiwany jest wskazany **merged model**. Model `-Adapter` wymaga oddzielnej obsługi LoRA i nie jest celem tej wersji.
-- API koncentruje się na `/v1/systemone`; nie implementuje proxy zwykłego czatu `/v1/chat/completions` ani dwóch procesów `backend`/`frontend`.
-- Prompt zadaniowy tej wersji jest prostym promptem ChatML i wymaga walidacji względem oryginalnego promptu publikowanego w upstreamie przed oczekiwaniem identycznych prawdopodobieństw.
-- Request-level features `permutations`, `read_twice` i `questions_before_state` są zaimplementowane. W odróżnieniu od prostego cache tekstowego backend ponownie wykorzystuje cache KV llama.cpp i cofa go do wspólnego prefiksu tokenów.
-- Generator permutacji jest deterministyczny i uwzględnia tylko unikalne kolejności (dla dwóch opcji najwyżej dwie). Wewnętrzny algorytm doboru kolejności w upstream nie został potwierdzony na poziomie źródła, dlatego identyczność pojedynczych permutacji nie jest deklarowana.
-
-## Źródła modelu i protokołu
-
-- Model: https://huggingface.co/speakleash/Bielik-One-11B-v3.1-r1
-- Oryginalny engine: https://github.com/speakleash/bielik-one
-- Licencja wag i oryginalnego projektu: Apache-2.0. Licencja wag pozostaje niezależna od licencji tej implementacji.

@@ -133,14 +133,14 @@ def test_backend_reuses_kv_prefix_and_only_evaluates_question_suffix(tmp_path, m
     assert len(calls) == 2
 
 
-def make_backend(tmp_path, monkeypatch, llama_class):
+def make_backend(tmp_path, monkeypatch, llama_class, *, mode="auto"):
     model_file = tmp_path / "model.gguf"
     model_file.write_bytes(b"fake")
     fake_module = types.ModuleType("llama_cpp")
     fake_module.Llama = llama_class
     fake_module.llama_get_logits_ith = lambda *_: None
     monkeypatch.setitem(sys.modules, "llama_cpp", fake_module)
-    return LlamaCppBackend(EngineConfig(model_path=str(model_file), n_ctx=512))
+    return LlamaCppBackend(EngineConfig(model_path=str(model_file), n_ctx=512, mode=mode))
 
 
 def test_backend_discovers_4b_vocabulary_and_reads_its_logits(tmp_path, monkeypatch):
@@ -167,7 +167,7 @@ def test_backend_rejects_missing_decision_vocabulary(tmp_path, monkeypatch, toke
         decision_token_count = token_count
 
     with pytest.raises(BackendError, match="at least two native decision tokens"):
-        make_backend(tmp_path, monkeypatch, MissingLlama)
+        make_backend(tmp_path, monkeypatch, MissingLlama, mode="legacy")
 
 
 def test_backend_rejects_gaps_in_decision_vocabulary(tmp_path, monkeypatch):
