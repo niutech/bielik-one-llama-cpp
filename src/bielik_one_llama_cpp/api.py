@@ -93,6 +93,7 @@ def create_app(
     active_backend = backend if backend is not None else engine.backend
     served_model = model_id or engine.model_id or DEFAULT_SERVED_MODEL_NAME
     backend_url = getattr(active_backend, "backend_url", None)
+    backend_api_key = getattr(active_backend, "backend_api_key", None)
     engine_name = getattr(active_backend, "engine_name", "llama-cpp-python")
     mode = "native" if engine.is_native else "legacy"
     calibration_name = Path(engine.calibration_path).name if engine.calibration_path else None
@@ -128,9 +129,13 @@ def create_app(
     async def lifespan(_app: FastAPI):
         nonlocal proxy_client
         if backend_url:
+            proxy_headers: dict[str, str] = {}
+            if isinstance(backend_api_key, str) and backend_api_key.strip():
+                proxy_headers["Authorization"] = f"Bearer {backend_api_key.strip()}"
             client_kwargs: dict[str, Any] = {
                 "timeout": httpx.Timeout(180.0, connect=10.0, read=3600.0),
                 "trust_env": False,
+                "headers": proxy_headers,
             }
             if proxy_transport is not None:
                 client_kwargs["transport"] = proxy_transport

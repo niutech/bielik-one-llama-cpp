@@ -97,7 +97,7 @@ class FakeNativeLlama:
         return {
             "id": "chat-1",
             "object": "chat.completion",
-            "model": kwargs.get("model", "bielik-base"),
+            "model": kwargs.get("model", "bielik-one"),
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "Odpowiedź testowa"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
         }
@@ -107,7 +107,7 @@ class FakeNativeLlama:
         return {
             "id": "cmpl-1",
             "object": "text_completion",
-            "model": kwargs.get("model", "bielik-base"),
+            "model": kwargs.get("model", "bielik-one"),
             "choices": [{"index": 0, "text": "Uzupełnienie", "finish_reason": "stop"}],
         }
 
@@ -196,7 +196,7 @@ def test_native_decision_engine_all_four_types_and_labels_per_option(tmp_path, m
     assert engine.is_native is True
 
     result = engine.decide({
-        "model": "bielik-base",
+        "model": "bielik-one",
         "state": "Faktura 12/2026 nie została opłacona po terminie.",
         "read_twice": False,
         "prompt_details": True,
@@ -299,8 +299,8 @@ def test_native_read_twice_threshold_and_strict_context_limit(tmp_path, monkeypa
 
 def test_unified_app_serves_chat_completions_and_systemone_without_kv_interference(tmp_path, monkeypatch):
     backend, _ = _make_native_backend(tmp_path, monkeypatch)
-    engine = DecisionEngine(backend, calibration=False, model_id="bielik-base")
-    app = create_app(engine, model_id="bielik-base", backend=backend)
+    engine = DecisionEngine(backend, calibration=False, model_id="bielik-one")
+    app = create_app(engine, model_id="bielik-one", backend=backend)
 
     with TestClient(app) as client:
         health = client.get("/v1/systemone/health")
@@ -310,11 +310,11 @@ def test_unified_app_serves_chat_completions_and_systemone_without_kv_interferen
 
         models = client.get("/v1/models")
         assert models.status_code == 200
-        assert models.json()["data"][0]["id"] == "bielik-base"
+        assert models.json()["data"][0]["id"] == "bielik-one"
 
         # 1. Decision request populates KV cache prefix
         dec1 = client.post("/v1/systemone", json={
-            "model": "bielik-base",
+            "model": "bielik-one",
             "state": "Stan testowy",
             "questions": {"q": {"type": "noul", "instructions": "Czy?"}},
         })
@@ -323,7 +323,7 @@ def test_unified_app_serves_chat_completions_and_systemone_without_kv_interferen
 
         # 2. Chat completion on the SAME loaded Llama instance clears decision KV cache cleanly
         chat = client.post("/v1/chat/completions", json={
-            "model": "bielik-base",
+            "model": "bielik-one",
             "messages": [{"role": "user", "content": "Cześć"}],
             "temperature": 0.2,
         })
@@ -333,7 +333,7 @@ def test_unified_app_serves_chat_completions_and_systemone_without_kv_interferen
 
         # 3. Streaming chat completion works via SSE
         stream_chat = client.post("/v1/chat/completions", json={
-            "model": "bielik-base",
+            "model": "bielik-one",
             "messages": [{"role": "user", "content": "Cześć"}],
             "stream": True,
         })
@@ -344,7 +344,7 @@ def test_unified_app_serves_chat_completions_and_systemone_without_kv_interferen
 
         # 4. Subsequent decision request still works accurately
         dec2 = client.post("/v1/systemone", json={
-            "model": "bielik-base",
+            "model": "bielik-one",
             "state": "Stan testowy",
             "questions": {"q": {"type": "noul", "instructions": "Czy?"}},
         })
@@ -358,7 +358,7 @@ def test_unified_app_serves_chat_completions_and_systemone_without_kv_interferen
         })
         assert bad_model.status_code == 400
         bad_lp = client.post("/v1/chat/completions", json={
-            "model": "bielik-base",
+            "model": "bielik-one",
             "messages": [{"role": "user", "content": "Hi"}],
             "prompt_logprobs": 5,
         })
@@ -419,7 +419,7 @@ def test_native_calibrate_model_fits_labels_temperature_not_binary(tmp_path):
 
     class FakeNativeEngine:
         is_native = True
-        model_id = "bielik-base"
+        model_id = "bielik-one"
 
         def decide(self, _req):
             return {"answers": {"tags": {"probabilities": {"x": 0.9, "y": 0.1}}}}
@@ -444,12 +444,40 @@ def test_cli_parses_both_local_gguf_and_external_llama_server():
     assert local_args.decision_prefix == "empty-think"
 
     remote_args = parser.parse_args([
-        "serve", "--backend-url", "http://127.0.0.1:8080", "--decision-prefix", "plain", "--workers", "4"
+        "serve",
+        "--backend-url", "http://127.0.0.1:8080",
+        "--api-key", "secret-123",
+        "--model-name", "moj-bielik",
+        "--decision-prefix", "plain",
+        "--workers", "4",
     ])
     assert remote_args.model is None
     assert remote_args.backend_url == "http://127.0.0.1:8080"
+    assert remote_args.api_key == "secret-123"
+    assert remote_args.served_model_name == "moj-bielik"
     assert remote_args.decision_prefix == "plain"
     assert remote_args.workers == 4
+
+    check_args = parser.parse_args([
+        "check",
+        "--backend-url", "https://example.test/llama",
+        "--api-key", "secret-456",
+        "--model-name", "bielik-alias",
+    ])
+    assert check_args.backend_url == "https://example.test/llama"
+    assert check_args.api_key == "secret-456"
+    assert check_args.served_model_name == "bielik-alias"
+
+    cal_args = parser.parse_args([
+        "calibrate",
+        "--backend-url", "https://example.test/llama",
+        "--api-key", "secret-789",
+        "--model-name", "bielik-cal",
+        "--dataset", "val.jsonl",
+        "--output", "out.json",
+    ])
+    assert cal_args.api_key == "secret-789"
+    assert cal_args.served_model_name == "bielik-cal"
 
 
 def test_streaming_lock_releases_safely_across_threads(tmp_path, monkeypatch):
@@ -541,3 +569,37 @@ def test_local_chat_filters_disallowed_llama_kwargs_and_validates_max_tokens(tmp
     last_call = backend.llm.chat_calls[-1]
     assert "grammar" not in last_call
     assert last_call["max_tokens"] == 512
+
+
+def test_native_vocab_handles_llama_cpp_dummy_space_after_think():
+    from bielik_one_llama_cpp.native_tokens import NativeTokenVocabulary
+
+    base_tokens = {"<s>": 1, "<|im_start|>": 32000, "assistant": 13892, "\n": 13, "<think>": 32007, "</think>": 32008}
+    bare_ids = {sym: 1000 + i for i, sym in enumerate(["no", "yes", *(str(d) for d in range(10)), *"ABCDEFGHIJKLMNOPQRSTUVWXYZ"])}
+
+    def sp_encode(text: str) -> list[int]:
+        if text == "\n":
+            return [28705, base_tokens["\n"]]
+        if text.startswith("\n"):
+            rest = text[1:]
+            head = [28705, base_tokens["\n"]]
+            for sym, tid in bare_ids.items():
+                if rest == sym or rest.startswith(sym + ".") or rest.startswith(sym + ":"):
+                    return head + [tid]
+            return head + [9999]
+        if text == "<|im_start|>assistant\n":
+            return [32000, 13892, 13]
+        if text == "<|im_start|>assistant\n<think></think>":
+            return [32000, 13892, 13, 32007, 32008]
+        if text.startswith("<|im_start|>assistant\n<think></think>"):
+            # Simulate llama.cpp SentencePiece inserting dummy space / space-prefixed token after </think>.
+            return [32000, 13892, 13, 32007, 32008, 28705, bare_ids.get(text.split("</think>", 1)[1], 9999)]
+        if text.startswith("<|im_start|>assistant\n"):
+            sym = text[len("<|im_start|>assistant\n"):]
+            return [32000, 13892, 13, bare_ids[sym]]
+        return [9999]
+
+    vocab = NativeTokenVocabulary(sp_encode, empty_think=True)
+    assert vocab.choice_token_ids(1) == [bare_ids["A"]]
+    assert vocab.semantic_tokens["yes"] == bare_ids["yes"]
+    assert vocab.semantic_tokens["0"] == bare_ids["0"]

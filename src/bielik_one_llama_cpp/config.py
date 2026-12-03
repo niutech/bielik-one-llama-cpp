@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
 DEFAULT_MODEL_ID = "speakleash/Bielik-11B-v3.2-Instruct"
-DEFAULT_SERVED_MODEL_NAME = "bielik-base"
+DEFAULT_SERVED_MODEL_NAME = "bielik-one"
 DEFAULT_PORT = 8026
 DEFAULT_CONTEXT = 32768
 DEFAULT_READ_TWICE_MAX_INPUT_TOKENS = 4096
@@ -20,6 +20,7 @@ DECISION_TOKEN_BASE_ID = 32000  # Legacy HF config vocab_size=32651; standard to
 class EngineConfig:
     model_path: str | None = None
     backend_url: str | None = None
+    backend_api_key: str | None = field(default=None, repr=False)
     n_ctx: int = DEFAULT_CONTEXT
     n_gpu_layers: int = -1
     n_threads: int | None = None

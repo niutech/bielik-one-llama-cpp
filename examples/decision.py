@@ -1,7 +1,7 @@
 import requests
 
 BASE_URL = "http://127.0.0.1:8026"
-MODEL = "bielik-base"
+MODEL = "bielik-one"
 
 # 1. Typed decision (/v1/systemone)
 decision_payload = {

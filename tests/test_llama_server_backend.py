@@ -36,14 +36,14 @@ def _make_mock_llama_server(seen_completions: list[dict] | None = None):
         path = request.url.path
         if path == "/props":
             return httpx.Response(200, json={
-                "model_alias": "bielik-base",
+                "model_alias": "bielik-one",
                 "default_generation_settings": {"n_ctx": 32768},
                 "total_slots": 4,
             })
         if path == "/v1/models":
             return httpx.Response(200, json={
                 "object": "list",
-                "data": [{"id": "bielik-base", "object": "model", "owned_by": "llamacpp"}],
+                "data": [{"id": "bielik-one", "object": "model", "owned_by": "llamacpp"}],
             })
         if path == "/health":
             return httpx.Response(200, json={"status": "ok"})
@@ -96,7 +96,7 @@ def _make_mock_llama_server(seen_completions: list[dict] | None = None):
             return httpx.Response(200, json={
                 "id": "chat-ls",
                 "object": "chat.completion",
-                "model": body.get("model", "bielik-base"),
+                "model": body.get("model", "bielik-one"),
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "Z llama-server"}}],
             })
         return httpx.Response(404, json={"error": "not found"})
@@ -135,13 +135,13 @@ def test_llama_server_backend_tokenizes_scores_and_preserves_logit_ratios():
     )
     try:
         assert backend.mode == "native"
-        assert backend.model_alias == "bielik-base"
+        assert backend.model_alias == "bielik-one"
         assert backend.bos_token == "<s>"
         assert backend.max_ctx == 32768
 
         engine = DecisionEngine(backend, calibration=False)
         res = engine.decide({
-            "model": "bielik-base",
+            "model": "bielik-one",
             "state": "Klient nie zapłacił faktury w terminie.",
             "read_twice": False,
             "questions": {
@@ -209,10 +209,10 @@ def test_llama_server_app_health_models_chat_and_systemone():
 
             models = test_client.get("/v1/models")
             assert models.status_code == 200
-            assert models.json()["data"][0]["id"] == "bielik-base"
+            assert models.json()["data"][0]["id"] == "bielik-one"
 
             resp = test_client.post("/v1/systemone", json={
-                "model": "bielik-base",
+                "model": "bielik-one",
                 "state": "test",
                 "read_twice": False,
                 "questions": {"q": {"type": "noul", "instructions": "Czy?"}},
@@ -225,10 +225,10 @@ def test_llama_server_app_health_models_chat_and_systemone():
             })
             assert chat.status_code == 200
             assert chat.json()["choices"][0]["message"]["content"] == "Z llama-server"
-            assert chat.json()["model"] == "bielik-base"
+            assert chat.json()["model"] == "bielik-one"
 
             stream_chat = test_client.post("/v1/chat/completions", json={
-                "model": "bielik-base",
+                "model": "bielik-one",
                 "messages": [{"role": "user", "content": "Hej"}],
                 "stream": True,
             })
@@ -276,6 +276,81 @@ def test_llama_server_startup_is_lazy_and_maps_503_and_n_ctx():
         assert tokenize_calls < 200  # Did not eagerly scan a..z and AA..ZZ at startup.
         with pytest.raises(BackendBusyError):
             backend.score_tokens([1, 2, 3], [6, 7])
+    finally:
+        backend.close()
+        client.close()
+
+
+def test_llama_server_sends_bearer_api_key_and_uses_custom_model_name():
+    seen_auth_paths: list[tuple[str, str | None]] = []
+    sync_transport = _make_mock_llama_server()
+
+    def auth_sync_handler(request: httpx.Request) -> httpx.Response:
+        seen_auth_paths.append((request.url.path, request.headers.get("authorization")))
+        if request.headers.get("authorization") != "Bearer test-secret-key":
+            return httpx.Response(401, json={"error": "unauthorized"})
+        return sync_transport.handle_request(request)
+
+    class _Stream(httpx.AsyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        async def __aiter__(self):
+            yield self._data
+
+    async def auth_async_handler(request: httpx.Request) -> httpx.Response:
+        resp = auth_sync_handler(request)
+        body_bytes = resp.read()
+        return httpx.Response(
+            status_code=resp.status_code,
+            headers=[(k, v) for k, v in resp.headers.raw if k.lower() != b"content-length"],
+            stream=_Stream(body_bytes),
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(auth_sync_handler))
+    config = EngineConfig(
+        backend_url="http://127.0.0.1:8080",
+        backend_api_key="test-secret-key",
+        served_model_name="custom-bielik-model",
+    )
+    assert "test-secret-key" not in repr(config)
+
+    backend = LlamaServerBackend(config, client=client)
+    try:
+        assert backend.model_alias == "custom-bielik-model"
+        engine = DecisionEngine(backend, calibration=False, model_id=backend.model_alias)
+        app = create_app(
+            engine,
+            model_id=backend.model_alias,
+            backend=backend,
+            proxy_transport=httpx.MockTransport(auth_async_handler),
+        )
+        with TestClient(app) as test_client:
+            health = test_client.get("/v1/systemone/health")
+            assert health.status_code == 200
+            assert health.json()["model"] == "custom-bielik-model"
+
+            models = test_client.get("/v1/models")
+            assert models.status_code == 200
+            assert models.json()["data"][0]["id"] == "custom-bielik-model"
+
+            dec = test_client.post("/v1/systemone", json={
+                "state": "Stan testowy",
+                "read_twice": False,
+                "questions": {"q": {"type": "noul", "instructions": "Czy?"}},
+            })
+            assert dec.status_code == 200
+            assert dec.json()["model"] == "custom-bielik-model"
+
+            chat = test_client.post("/v1/chat/completions", json={
+                "messages": [{"role": "user", "content": "Hej"}],
+            })
+            assert chat.status_code == 200
+            assert chat.json()["model"] == "custom-bielik-model"
+
+        checked_paths = {p for p, _ in seen_auth_paths}
+        assert {"/props", "/v1/models", "/tokenize", "/health", "/completion", "/v1/chat/completions"} <= checked_paths
+        assert all(auth == "Bearer test-secret-key" for _, auth in seen_auth_paths)
     finally:
         backend.close()
         client.close()

@@ -35,6 +35,18 @@ def _add_runtime_arguments(
         help="URL of an external llama-server instance (e.g. http://127.0.0.1:8080)",
     )
     parser.add_argument(
+        "--api-key",
+        dest="api_key",
+        default=None,
+        help="optional Bearer API key for an external llama-server instance",
+    )
+    parser.add_argument(
+        "--model-name",
+        dest="served_model_name",
+        default=None,
+        help=f"optional public model name (default: {DEFAULT_SERVED_MODEL_NAME!r} or llama-server alias)",
+    )
+    parser.add_argument(
         "--mode",
         choices=["auto", "native", "legacy"],
         default="auto",
@@ -64,6 +76,7 @@ def _make_backend(args: argparse.Namespace, *, vocab_only: bool = False) -> Any:
     config = EngineConfig(
         model_path=args.model,
         backend_url=args.backend_url,
+        backend_api_key=getattr(args, "api_key", None),
         n_ctx=n_ctx,
         n_gpu_layers=args.n_gpu_layers,
         n_threads=args.n_threads,
@@ -116,11 +129,6 @@ def _build_parser() -> argparse.ArgumentParser:
     serve.add_argument("model", nargs="?", default=None, help="path to GGUF file (optional with --backend-url)")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=DEFAULT_PORT)
-    serve.add_argument(
-        "--served-model-name",
-        default=None,
-        help=f"public model name in /v1/models (default: {DEFAULT_SERVED_MODEL_NAME!r} or llama-server alias)",
-    )
     _add_runtime_arguments(serve)
     calibration = serve.add_mutually_exclusive_group()
     calibration.add_argument(
@@ -224,7 +232,16 @@ def main() -> None:
             raise SystemExit("--output is required when calibrating via --backend-url without a GGUF path")
         backend = _make_backend(args)
         try:
-            engine = DecisionEngine(backend, calibration=False)
+            served_name = (
+                args.served_model_name
+                or getattr(backend, "model_alias", None)
+                or (
+                    DEFAULT_SERVED_MODEL_NAME
+                    if backend.mode == "native"
+                    else (Path(args.model).name if args.model else DEFAULT_SERVED_MODEL_NAME)
+                )
+            )
+            engine = DecisionEngine(backend, calibration=False, model_id=served_name)
             result = calibrate_model(
                 engine,
                 model_path=args.model,

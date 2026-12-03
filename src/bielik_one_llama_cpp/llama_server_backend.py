@@ -40,6 +40,11 @@ class LlamaServerBackend:
             raise BackendError("External llama-server mode supports native Bielik 3.2 only")
         self.config = config
         self.backend_url = config.backend_url.rstrip("/")
+        api_key = config.backend_api_key.strip() if isinstance(config.backend_api_key, str) else ""
+        self.backend_api_key: str | None = api_key or None
+        self._auth_headers: dict[str, str] = (
+            {"Authorization": f"Bearer {self.backend_api_key}"} if self.backend_api_key else {}
+        )
         self.decision_prefix = config.decision_prefix
         self.empty_think = config.decision_prefix == "empty-think"
         self._owns_client = client is None
@@ -47,6 +52,7 @@ class LlamaServerBackend:
         self._client = client or httpx.Client(
             timeout=httpx.Timeout(config.backend_timeout, connect=10.0),
             trust_env=False,
+            headers=self._auth_headers,
             limits=httpx.Limits(
                 max_connections=pool_connections,
                 max_keepalive_connections=pool_connections,
@@ -57,7 +63,11 @@ class LlamaServerBackend:
             thread_name_prefix="llama-server-read",
         )
         self.served_models: list[dict[str, Any]] = []
-        self.model_alias: str | None = config.served_model_name
+        custom_model_name = (
+            config.served_model_name.strip() if isinstance(config.served_model_name, str) else ""
+        )
+        self.model_alias: str | None = custom_model_name or None
+        self._props_bos_token: str | None = None
         self._max_ctx: int = config.n_ctx
         self.decision_token_ids: tuple[int, ...] | None = None
         self.native_vocab: NativeTokenVocabulary | None = None
@@ -79,13 +89,16 @@ class LlamaServerBackend:
 
     def _probe_server(self) -> None:
         try:
-            props_resp = self._client.get(f"{self.backend_url}/props")
+            props_resp = self._client.get(f"{self.backend_url}/props", headers=self._auth_headers)
             props_resp.raise_for_status()
             props = props_resp.json()
             gen = props.get("default_generation_settings") or {}
             ctx = gen.get("n_ctx") or props.get("n_ctx")
             if isinstance(ctx, int) and ctx >= 256:
                 self._max_ctx = min(self._max_ctx, ctx)
+            props_bos = props.get("bos_token")
+            if isinstance(props_bos, str) and props_bos:
+                self._props_bos_token = props_bos
             if not self.model_alias:
                 alias = props.get("model_alias")
                 if isinstance(alias, str) and alias.strip():
@@ -98,7 +111,7 @@ class LlamaServerBackend:
             raise BackendError(f"Failed to connect to llama-server at {self.backend_url}: {exc}") from exc
 
         try:
-            models_resp = self._client.get(f"{self.backend_url}/v1/models")
+            models_resp = self._client.get(f"{self.backend_url}/v1/models", headers=self._auth_headers)
             if models_resp.is_success:
                 data = models_resp.json().get("data")
                 if isinstance(data, list):
@@ -114,6 +127,7 @@ class LlamaServerBackend:
         try:
             resp = self._client.post(
                 f"{self.backend_url}/tokenize",
+                headers=self._auth_headers,
                 json={"content": "", "add_special": True, "with_pieces": True},
             )
             resp.raise_for_status()
@@ -127,6 +141,7 @@ class LlamaServerBackend:
                 bos_id = int(first["id"] if isinstance(first, dict) else first)
                 detok = self._client.post(
                     f"{self.backend_url}/detokenize",
+                    headers=self._auth_headers,
                     json={"tokens": [bos_id]},
                 )
                 if detok.is_success:
@@ -135,6 +150,8 @@ class LlamaServerBackend:
                         return content
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             pass
+        if self._props_bos_token and len(self.tokenize(self._props_bos_token)) == 1:
+            return self._props_bos_token
         if len(self.tokenize("<s>")) == 1:
             return "<s>"
         return ""
@@ -152,6 +169,7 @@ class LlamaServerBackend:
         try:
             resp = self._client.post(
                 f"{self.backend_url}/tokenize",
+                headers=self._auth_headers,
                 json={"content": text, "add_special": False, "parse_special": True},
             )
             resp.raise_for_status()
@@ -207,7 +225,11 @@ class LlamaServerBackend:
             "logit_bias": [[tid, 250.0] for tid in wanted],
         }
         try:
-            resp = self._client.post(f"{self.backend_url}/completion", json=payload)
+            resp = self._client.post(
+                f"{self.backend_url}/completion",
+                headers=self._auth_headers,
+                json=payload,
+            )
             resp.raise_for_status()
             data = resp.json()
         except httpx.TimeoutException as exc:

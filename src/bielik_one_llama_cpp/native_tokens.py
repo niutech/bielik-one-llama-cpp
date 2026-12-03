@@ -26,8 +26,12 @@ class NativeTokenVocabulary:
         self._encode_batch = encode_batch_fn
         self.empty_think = empty_think
         self.max_labels = max_labels
-        self.suffix = "<|im_start|>assistant\n" + ("<think></think>" if empty_think else "")
-        self._suffix_ids = list(encode_fn(self.suffix))
+        self.plain_suffix = "<|im_start|>assistant\n"
+        self.suffix = self.plain_suffix + ("<think></think>" if empty_think else "")
+        self._plain_suffix_ids = list(encode_fn(self.plain_suffix))
+        self._suffix_ids = (
+            list(encode_fn(self.suffix)) if self.empty_think else list(self._plain_suffix_ids)
+        )
         self._nl_ids = list(encode_fn("\n"))
         self._label_tokens: dict[str, int] = {}
         self._label_pool: list[str] | None = None
@@ -70,9 +74,21 @@ class NativeTokenVocabulary:
             return results
 
         suffix_encoded = self._encode_many([self.suffix + sym for sym, _ in suffix_candidates])
+        plain_fallback: list[tuple[str, int]] = []
         for (sym, token_id), encoded in zip(suffix_candidates, suffix_encoded, strict=True):
             if encoded == self._suffix_ids + [token_id]:
                 results[sym] = token_id
+            elif self.empty_think:
+                plain_fallback.append((sym, token_id))
+
+        # SentencePiece in llama.cpp treats </think> as a special token and inserts a dummy
+        # space prefix before the following character during string tokenization, even though
+        # Bielik 3.2 predicts the bare token (same as after <|im_start|>assistant\n) at runtime.
+        if plain_fallback:
+            plain_encoded = self._encode_many([self.plain_suffix + sym for sym, _ in plain_fallback])
+            for (sym, token_id), encoded in zip(plain_fallback, plain_encoded, strict=True):
+                if encoded == self._plain_suffix_ids + [token_id]:
+                    results[sym] = token_id
         return results
 
     def _validate_core(self) -> None:
