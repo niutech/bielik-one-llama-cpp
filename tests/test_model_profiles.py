@@ -10,25 +10,34 @@ from bielik_one_llama_cpp.model_profiles import detect_model_profile, resolve_au
 
 def test_detects_11b_gguf_quantization():
     assert detect_model_profile("Bielik-One-11B-v3.1-r1-Q4_K_M.gguf").as_dict() == {
-        "family": "11B", "quantization": "Q4_K_M"
+        "family": "11B", "quantization": "Q4_K_M", "version": "3.1"
     }
     assert detect_model_profile("Bielik-One-11B-v3.1-r1-Q8_0.gguf").as_dict() == {
-        "family": "11B", "quantization": "Q8_0"
+        "family": "11B", "quantization": "Q8_0", "version": "3.1"
     }
     assert detect_model_profile("Bielik-One-11B-v3.1-r1-BF16.gguf").as_dict() == {
-        "family": "11B", "quantization": "BF16"
+        "family": "11B", "quantization": "BF16", "version": "3.1"
+    }
+
+
+def test_detects_v32_bf16_and_q8_profiles():
+    assert detect_model_profile("Bielik-11B-v3.2-Instruct-BF16.gguf").as_dict() == {
+        "family": "11B", "quantization": "BF16", "version": "3.2"
+    }
+    assert detect_model_profile("Bielik-11B-v3.2-Instruct-Q8_0.gguf").as_dict() == {
+        "family": "11B", "quantization": "Q8_0", "version": "3.2"
     }
 
 
 def test_detects_4b_gguf_quantization():
     assert detect_model_profile("Bielik-One-4B-r1-Q4_K_M.gguf").as_dict() == {
-        "family": "4B", "quantization": "Q4_K_M"
+        "family": "4B", "quantization": "Q4_K_M", "version": "r1"
     }
     assert detect_model_profile("Bielik-One-4B-r1-Q8_0.gguf").as_dict() == {
-        "family": "4B", "quantization": "Q8_0"
+        "family": "4B", "quantization": "Q8_0", "version": "r1"
     }
     assert detect_model_profile("Bielik-One-4B-r1-BF16.gguf").as_dict() == {
-        "family": "4B", "quantization": "BF16"
+        "family": "4B", "quantization": "BF16", "version": "r1"
     }
 
 
