@@ -1,10 +1,10 @@
 # Bielik-11B-v3.2 GGUF: BF16, Q8_0 i kalibracja
 
-Silnik obsługuje natywny tryb **`speakleash/Bielik-11B-v3.2-Instruct`** w plikach GGUF **`BF16`** oraz **`Q8_0`** (bez dodatkowych wag, LoRA i bez narzutu pamięci między czatem a decyzjami).
+Silnik obsługuje natywny tryb `Bielik-11B-v3.2-Instruct` w plikach GGUF `BF16` oraz `Q8_0` (bez dodatkowych wag, LoRA i bez narzutu pamięci między czatem a decyzjami).
 
-## Konwersja modelu do GGUF (BF16 oraz Q8_0)
+## Konwersja modelu do GGUF
 
-Pobierz oryginalny checkpoint `speakleash/Bielik-11B-v3.2-Instruct` (w tym `calibration.json` i tokenizer) i przekonwertuj go narzędziami `llama.cpp`:
+Pobierz oryginalny checkpoint `speakleash/Bielik-11B-v3.2-Instruct` (w tym `calibration.json` i tokenizer) i przekonwertuj go narzędziami llama.cpp:
 
 ```bash
 hf download speakleash/Bielik-11B-v3.2-Instruct --local-dir ./Bielik-11B-v3.2-Instruct
@@ -35,7 +35,7 @@ bielik-one-llama-cpp check --backend-url http://127.0.0.1:8080
 
 ## Zasady automatycznej kalibracji
 
-W trybie natywnym Bielika 3.2 biblioteka **nie zawiera wbudowanych na sztywno temperatur** (temperatury z v3.1 nie mają zastosowania do natywnych tokenów odpowiedzi v3.2). Kolejność automatycznego wyboru przy `--calibration auto` (domyślne):
+W trybie natywnym Bielika 3.2 biblioteka nie zawiera wbudowanych na sztywno temperatur (temperatury z v3.1 nie mają zastosowania do natywnych tokenów odpowiedzi v3.2). Kolejność automatycznego wyboru przy `--calibration auto` (domyślne):
 
 1. Plik dodatkowy `<nazwa-pliku-GGUF-bez-rozszerzenia>.calibration.json` obok pliku GGUF (np. `Bielik-11B-v3.2-Instruct-Q8_0.calibration.json` lub `Bielik-11B-v3.2-Instruct-BF16.calibration.json`).
 2. Plik `calibration.json` w katalogu pliku GGUF, jeśli zadeklarowana w nim precyzja pasuje do wariantu GGUF (np. oficjalny `calibration.json` dla `BF16`). Dla `Q8_0` nie jest automatycznie używany plik kalibracji dla `BF16`.
