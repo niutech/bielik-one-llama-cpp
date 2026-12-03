@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -22,17 +23,30 @@ MAX_BODY_BYTES = 16 * 1024 * 1024
 _LOG = logging.getLogger(__name__)
 
 
-def _openai_error(status: int, message: str, *, param: str | None = None) -> JSONResponse:
+def _openai_error(
+    status: int,
+    message: str,
+    *,
+    param: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    if status >= 500:
+        err_type = "server_error"
+    elif status == 401:
+        err_type = "authentication_error"
+    else:
+        err_type = "invalid_request_error"
     return JSONResponse(
         status_code=status,
         content={
             "error": {
                 "message": message,
-                "type": "server_error" if status >= 500 else "invalid_request_error",
+                "type": err_type,
                 "param": param,
                 "code": status,
             }
         },
+        headers=headers,
     )
 
 
@@ -87,13 +101,17 @@ def create_app(
     *,
     model_id: str | None = None,
     backend: Any | None = None,
+    api_key: str | None = None,
     proxy_transport: Any | None = None,
     max_concurrent_requests: int = 32,
 ) -> FastAPI:
     active_backend = backend if backend is not None else engine.backend
     served_model = model_id or engine.model_id or DEFAULT_SERVED_MODEL_NAME
+    expected_api_key = api_key.strip() if isinstance(api_key, str) and api_key.strip() else None
     backend_url = getattr(active_backend, "backend_url", None)
     backend_api_key = getattr(active_backend, "backend_api_key", None)
+    configured_backend_model = getattr(active_backend, "configured_backend_model_name", None)
+    discovered_backend_model = getattr(active_backend, "model_alias", None)
     engine_name = getattr(active_backend, "engine_name", "llama-cpp-python")
     mode = "native" if engine.is_native else "legacy"
     calibration_name = Path(engine.calibration_path).name if engine.calibration_path else None
@@ -159,6 +177,36 @@ def create_app(
     app.state.engine = engine
     app.state.backend = active_backend
     app.state.model_id = served_model
+
+    if expected_api_key is not None:
+
+        @app.middleware("http")
+        async def api_key_auth_middleware(request: Request, call_next):
+            if request.url.path in {"/health", "/ping"}:
+                return await call_next(request)
+            auth_header = request.headers.get("authorization")
+            provided_key: str | None = None
+            if auth_header is not None:
+                scheme, _, token = auth_header.strip().partition(" ")
+                if scheme.lower() == "bearer" and token.strip():
+                    provided_key = token.strip()
+            else:
+                x_api_key = request.headers.get("x-api-key")
+                if x_api_key and x_api_key.strip():
+                    provided_key = x_api_key.strip()
+            if provided_key is None or not secrets.compare_digest(provided_key, expected_api_key):
+                if request.url.path.startswith("/v1/systemone"):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"error": "Invalid or missing API key", "code": "UNAUTHORIZED"},
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                return _openai_error(
+                    401,
+                    "Invalid or missing API key",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            return await call_next(request)
 
     @app.exception_handler(InvalidDecisionRequest)
     async def invalid_request_handler(_: Request, exc: InvalidDecisionRequest) -> JSONResponse:
@@ -243,9 +291,11 @@ def create_app(
                     try:
                         data = resp.json()
                         if isinstance(data, dict) and isinstance(data.get("data"), list):
-                            ids = {item.get("id") for item in data["data"] if isinstance(item, dict)}
-                            if app.state.model_id not in ids:
-                                data["data"].insert(0, {"id": app.state.model_id, "object": "model", "owned_by": "speakleash"})
+                            existing = [item for item in data["data"] if isinstance(item, dict)]
+                            matching = next((item for item in existing if item.get("id") == app.state.model_id), None)
+                            others = [item for item in data["data"] if not (isinstance(item, dict) and item.get("id") == app.state.model_id)]
+                            primary = matching or {"id": app.state.model_id, "object": "model", "owned_by": "speakleash"}
+                            data["data"] = [primary, *others]
                             return JSONResponse(content=data, status_code=resp.status_code)
                     except ValueError:
                         pass
@@ -297,12 +347,26 @@ def create_app(
         try:
             if backend_url and proxy_client is not None:
                 is_stream = bool(payload.get("stream"))
+                target_backend_model = configured_backend_model or (
+                    discovered_backend_model if payload["model"] == app.state.model_id else None
+                )
+                rewrote_model = (
+                    isinstance(target_backend_model, str)
+                    and bool(target_backend_model)
+                    and target_backend_model != payload["model"]
+                )
+                if rewrote_model:
+                    upstream_payload = dict(payload)
+                    upstream_payload["model"] = target_backend_model
+                    upstream_body = json.dumps(upstream_payload).encode("utf-8")
+                else:
+                    upstream_body = encoded_body
                 try:
                     proxied = await proxy_client.send(
                         proxy_client.build_request(
                             "POST",
                             f"{backend_url}{request.url.path}",
-                            content=encoded_body,
+                            content=upstream_body,
                             headers={"Content-Type": "application/json", "Accept-Encoding": "identity"},
                         ),
                         stream=is_stream,
@@ -312,6 +376,14 @@ def create_app(
                 except httpx.HTTPError:
                     return _openai_error(502, "llama-server unavailable")
                 if not is_stream:
+                    if rewrote_model and proxied.is_success:
+                        try:
+                            resp_data = proxied.json()
+                            if isinstance(resp_data, dict) and "model" in resp_data:
+                                resp_data["model"] = payload["model"]
+                                return JSONResponse(content=resp_data, status_code=proxied.status_code)
+                        except ValueError:
+                            pass
                     return Response(
                         content=proxied.content,
                         status_code=proxied.status_code,

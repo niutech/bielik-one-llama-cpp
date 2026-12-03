@@ -63,10 +63,14 @@ class LlamaServerBackend:
             thread_name_prefix="llama-server-read",
         )
         self.served_models: list[dict[str, Any]] = []
-        custom_model_name = (
-            config.served_model_name.strip() if isinstance(config.served_model_name, str) else ""
+        raw_backend_model = config.backend_model_name if config.backend_model_name is not None else config.served_model_name
+        custom_backend_model = raw_backend_model.strip() if isinstance(raw_backend_model, str) else ""
+        self.configured_backend_model_name: str | None = (
+            config.backend_model_name.strip()
+            if isinstance(config.backend_model_name, str) and config.backend_model_name.strip()
+            else None
         )
-        self.model_alias: str | None = custom_model_name or None
+        self.model_alias: str | None = custom_backend_model or None
         self._props_bos_token: str | None = None
         self._max_ctx: int = config.n_ctx
         self.decision_token_ids: tuple[int, ...] | None = None
@@ -310,6 +314,7 @@ class LlamaServerBackend:
             "decision_prefix": self.decision_prefix,
             "bos_token": self.bos_token,
             "max_ctx": self._max_ctx,
+            "backend_model_name": self.model_alias,
             "model_alias": self.model_alias,
             "choice_capacity": len(pool),
             "native_label_pool_count": len(pool),

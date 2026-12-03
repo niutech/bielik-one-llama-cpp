@@ -72,13 +72,13 @@ llama-server -m ./Bielik-11B-v3.2-Instruct-Q8_0.gguf \
   --ctx-size 32768 --parallel 4 --jinja -ngl 99
 ```
 
-Następnie uruchom frontend/silnik decyzji wskazując `--backend-url` (opcjonalnie `--api-key` dla serwerów wymagających uwierzytelniania oraz `--model-name` dla własnej nazwy modelu):
+Następnie uruchom frontend/silnik decyzji wskazując `--backend-url` (opcjonalnie `--backend-api-key` i `--backend-model-name` dla zewnętrznego `llama-server`, ewentualnie `--model-name` i `--api-key` dla samego serwera `bielik-one-llama-cpp`):
 
 ```bash
 bielik-one-llama-cpp check --backend-url http://127.0.0.1:8080
 
 bielik-one-llama-cpp serve --backend-url http://127.0.0.1:8080 \
-  --api-key "$LLAMA_KEY" --model-name "$LLAMA_MODEL" \
+  --backend-api-key "$LLAMA_KEY" --backend-model-name "$LLAMA_MODEL" \
   --host 127.0.0.1 --port 8026 --workers 4 \
   --calibration ./Bielik-11B-v3.2-Instruct-Q8_0.calibration.json
 ```

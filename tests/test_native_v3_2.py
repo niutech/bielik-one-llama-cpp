@@ -446,38 +446,44 @@ def test_cli_parses_both_local_gguf_and_external_llama_server():
     remote_args = parser.parse_args([
         "serve",
         "--backend-url", "http://127.0.0.1:8080",
-        "--api-key", "secret-123",
+        "--backend-api-key", "secret-123",
+        "--backend-model-name", "upstream-bielik",
         "--model-name", "moj-bielik",
+        "--api-key", "local-key",
         "--decision-prefix", "plain",
         "--workers", "4",
     ])
     assert remote_args.model is None
     assert remote_args.backend_url == "http://127.0.0.1:8080"
-    assert remote_args.api_key == "secret-123"
-    assert remote_args.served_model_name == "moj-bielik"
+    assert remote_args.backend_api_key == "secret-123"
+    assert remote_args.backend_model_name == "upstream-bielik"
+    assert remote_args.model_name == "moj-bielik"
+    assert remote_args.api_key == "local-key"
     assert remote_args.decision_prefix == "plain"
     assert remote_args.workers == 4
 
     check_args = parser.parse_args([
         "check",
         "--backend-url", "https://example.test/llama",
-        "--api-key", "secret-456",
-        "--model-name", "bielik-alias",
+        "--backend-api-key", "secret-456",
+        "--backend-model-name", "bielik-alias",
     ])
     assert check_args.backend_url == "https://example.test/llama"
-    assert check_args.api_key == "secret-456"
-    assert check_args.served_model_name == "bielik-alias"
+    assert check_args.backend_api_key == "secret-456"
+    assert check_args.backend_model_name == "bielik-alias"
 
     cal_args = parser.parse_args([
         "calibrate",
         "--backend-url", "https://example.test/llama",
-        "--api-key", "secret-789",
+        "--backend-api-key", "secret-789",
+        "--backend-model-name", "bielik-cal-upstream",
         "--model-name", "bielik-cal",
         "--dataset", "val.jsonl",
         "--output", "out.json",
     ])
-    assert cal_args.api_key == "secret-789"
-    assert cal_args.served_model_name == "bielik-cal"
+    assert cal_args.backend_api_key == "secret-789"
+    assert cal_args.backend_model_name == "bielik-cal-upstream"
+    assert cal_args.model_name == "bielik-cal"
 
 
 def test_streaming_lock_releases_safely_across_threads(tmp_path, monkeypatch):

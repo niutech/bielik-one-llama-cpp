@@ -281,14 +281,17 @@ def test_llama_server_startup_is_lazy_and_maps_503_and_n_ctx():
         client.close()
 
 
-def test_llama_server_sends_bearer_api_key_and_uses_custom_model_name():
+def test_llama_server_sends_backend_api_key_maps_backend_model_and_enforces_frontend_api_key():
     seen_auth_paths: list[tuple[str, str | None]] = []
+    seen_upstream_chat_models: list[str] = []
     sync_transport = _make_mock_llama_server()
 
     def auth_sync_handler(request: httpx.Request) -> httpx.Response:
         seen_auth_paths.append((request.url.path, request.headers.get("authorization")))
         if request.headers.get("authorization") != "Bearer test-secret-key":
             return httpx.Response(401, json={"error": "unauthorized"})
+        if request.url.path == "/v1/chat/completions":
+            seen_upstream_chat_models.append(json.loads(request.content).get("model"))
         return sync_transport.handle_request(request)
 
     class _Stream(httpx.AsyncByteStream):
@@ -311,46 +314,66 @@ def test_llama_server_sends_bearer_api_key_and_uses_custom_model_name():
     config = EngineConfig(
         backend_url="http://127.0.0.1:8080",
         backend_api_key="test-secret-key",
-        served_model_name="custom-bielik-model",
+        backend_model_name="upstream-bielik",
     )
     assert "test-secret-key" not in repr(config)
 
     backend = LlamaServerBackend(config, client=client)
     try:
-        assert backend.model_alias == "custom-bielik-model"
-        engine = DecisionEngine(backend, calibration=False, model_id=backend.model_alias)
+        assert backend.model_alias == "upstream-bielik"
+        assert backend.configured_backend_model_name == "upstream-bielik"
+        engine = DecisionEngine(backend, calibration=False, model_id="bielik-one")
         app = create_app(
             engine,
-            model_id=backend.model_alias,
+            model_id="bielik-one",
             backend=backend,
+            api_key="frontend-key",
             proxy_transport=httpx.MockTransport(auth_async_handler),
         )
         with TestClient(app) as test_client:
-            health = test_client.get("/v1/systemone/health")
+            # Public liveness endpoint works without frontend API key.
+            assert test_client.get("/health").status_code == 200
+
+            # /v1/* rejects missing or wrong frontend API key.
+            assert test_client.get("/v1/models").status_code == 401
+            assert test_client.post(
+                "/v1/systemone",
+                json={"state": "s", "questions": {"q": {"type": "noul"}}},
+                headers={"Authorization": "Bearer wrong-key"},
+            ).status_code == 401
+            assert test_client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "Hej"}]},
+            ).status_code == 401
+
+            auth = {"Authorization": "Bearer frontend-key"}
+            health = test_client.get("/v1/systemone/health", headers=auth)
             assert health.status_code == 200
-            assert health.json()["model"] == "custom-bielik-model"
+            assert health.json()["model"] == "bielik-one"
 
-            models = test_client.get("/v1/models")
+            models = test_client.get("/v1/models", headers=auth)
             assert models.status_code == 200
-            assert models.json()["data"][0]["id"] == "custom-bielik-model"
+            assert models.json()["data"][0]["id"] == "bielik-one"
 
-            dec = test_client.post("/v1/systemone", json={
+            dec = test_client.post("/v1/systemone", headers=auth, json={
                 "state": "Stan testowy",
                 "read_twice": False,
                 "questions": {"q": {"type": "noul", "instructions": "Czy?"}},
             })
             assert dec.status_code == 200
-            assert dec.json()["model"] == "custom-bielik-model"
+            assert dec.json()["model"] == "bielik-one"
 
-            chat = test_client.post("/v1/chat/completions", json={
+            chat = test_client.post("/v1/chat/completions", headers=auth, json={
+                "model": "bielik-one",
                 "messages": [{"role": "user", "content": "Hej"}],
             })
             assert chat.status_code == 200
-            assert chat.json()["model"] == "custom-bielik-model"
+            assert chat.json()["model"] == "bielik-one"
 
+        assert seen_upstream_chat_models == ["upstream-bielik"]
         checked_paths = {p for p, _ in seen_auth_paths}
         assert {"/props", "/v1/models", "/tokenize", "/health", "/completion", "/v1/chat/completions"} <= checked_paths
-        assert all(auth == "Bearer test-secret-key" for _, auth in seen_auth_paths)
+        assert all(header == "Bearer test-secret-key" for _, header in seen_auth_paths)
     finally:
         backend.close()
         client.close()

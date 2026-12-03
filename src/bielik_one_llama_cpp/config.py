@@ -21,6 +21,7 @@ class EngineConfig:
     model_path: str | None = None
     backend_url: str | None = None
     backend_api_key: str | None = field(default=None, repr=False)
+    backend_model_name: str | None = None
     n_ctx: int = DEFAULT_CONTEXT
     n_gpu_layers: int = -1
     n_threads: int | None = None

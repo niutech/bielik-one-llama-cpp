@@ -35,16 +35,22 @@ def _add_runtime_arguments(
         help="URL of an external llama-server instance (e.g. http://127.0.0.1:8080)",
     )
     parser.add_argument(
-        "--api-key",
-        dest="api_key",
+        "--backend-api-key",
+        dest="backend_api_key",
         default=None,
         help="optional Bearer API key for an external llama-server instance",
     )
     parser.add_argument(
-        "--model-name",
-        dest="served_model_name",
+        "--backend-model-name",
+        dest="backend_model_name",
         default=None,
-        help=f"optional public model name (default: {DEFAULT_SERVED_MODEL_NAME!r} or llama-server alias)",
+        help="optional upstream model name expected by an external llama-server instance",
+    )
+    parser.add_argument(
+        "--model-name",
+        dest="model_name",
+        default=None,
+        help=f"optional public model name exposed by bielik-one-llama-cpp (default: {DEFAULT_SERVED_MODEL_NAME!r})",
     )
     parser.add_argument(
         "--mode",
@@ -76,7 +82,8 @@ def _make_backend(args: argparse.Namespace, *, vocab_only: bool = False) -> Any:
     config = EngineConfig(
         model_path=args.model,
         backend_url=args.backend_url,
-        backend_api_key=getattr(args, "api_key", None),
+        backend_api_key=getattr(args, "backend_api_key", None),
+        backend_model_name=getattr(args, "backend_model_name", None),
         n_ctx=n_ctx,
         n_gpu_layers=args.n_gpu_layers,
         n_threads=args.n_threads,
@@ -87,7 +94,7 @@ def _make_backend(args: argparse.Namespace, *, vocab_only: bool = False) -> Any:
         mode=args.mode,
         decision_prefix=args.decision_prefix,
         chat_format=args.chat_format,
-        served_model_name=getattr(args, "served_model_name", None),
+        served_model_name=getattr(args, "model_name", None),
         backend_workers=args.workers,
         backend_timeout=args.backend_timeout,
     )
@@ -129,6 +136,12 @@ def _build_parser() -> argparse.ArgumentParser:
     serve.add_argument("model", nargs="?", default=None, help="path to GGUF file (optional with --backend-url)")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=DEFAULT_PORT)
+    serve.add_argument(
+        "--api-key",
+        dest="api_key",
+        default=None,
+        help="optional Bearer API key required from clients calling this server",
+    )
     _add_runtime_arguments(serve)
     calibration = serve.add_mutually_exclusive_group()
     calibration.add_argument(
@@ -189,10 +202,13 @@ def main() -> None:
             _LOG.info("Backend: %s (mode=%s)", backend.engine_name, backend.mode)
             _LOG.info("Calibration: %s", calibration_source)
 
-            served_name = (
-                args.served_model_name
-                or getattr(backend, "model_alias", None)
-                or (DEFAULT_SERVED_MODEL_NAME if backend.mode == "native" else Path(args.model).name)
+            custom_model_name = (
+                args.model_name.strip() if isinstance(args.model_name, str) and args.model_name.strip() else None
+            )
+            served_name = custom_model_name or (
+                DEFAULT_SERVED_MODEL_NAME
+                if backend.mode == "native"
+                else (Path(args.model).name if args.model else DEFAULT_SERVED_MODEL_NAME)
             )
             engine = DecisionEngine(
                 backend,
@@ -204,7 +220,12 @@ def main() -> None:
                 import uvicorn
             except ImportError as exc:  # pragma: no cover - exercised on runtime host
                 raise SystemExit("Install project dependencies first: pip install -e .") from exc
-            app = create_app(engine, model_id=served_name, backend=backend)
+            app = create_app(
+                engine,
+                model_id=served_name,
+                backend=backend,
+                api_key=args.api_key,
+            )
             uvicorn.run(app, host=args.host, port=args.port, log_level="info")
         finally:
             close_fn = getattr(backend, "close", None)
@@ -232,14 +253,13 @@ def main() -> None:
             raise SystemExit("--output is required when calibrating via --backend-url without a GGUF path")
         backend = _make_backend(args)
         try:
-            served_name = (
-                args.served_model_name
-                or getattr(backend, "model_alias", None)
-                or (
-                    DEFAULT_SERVED_MODEL_NAME
-                    if backend.mode == "native"
-                    else (Path(args.model).name if args.model else DEFAULT_SERVED_MODEL_NAME)
-                )
+            custom_model_name = (
+                args.model_name.strip() if isinstance(args.model_name, str) and args.model_name.strip() else None
+            )
+            served_name = custom_model_name or (
+                DEFAULT_SERVED_MODEL_NAME
+                if backend.mode == "native"
+                else (Path(args.model).name if args.model else DEFAULT_SERVED_MODEL_NAME)
             )
             engine = DecisionEngine(backend, calibration=False, model_id=served_name)
             result = calibrate_model(
